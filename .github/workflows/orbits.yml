@@ -1,0 +1,107 @@
+# Publishes orbits.json for Starwake (ADR 0006). Owner: A7.
+#
+#
+# Every 6 hours (docs/data-spike.md: keep 6 h, never longer than 12 h) it pulls CelesTrak OMM JSON for the
+# ISS, Tiangong and Starlink satellites launched in the last 30 days, validates it, and commits orbits.json
+# only if it changed. Format (read by OrbitFeed in the app's Satellites module):
+#   { "schema": 1, "generated": "<UTC ISO>", "source": "celestrak",
+#     "objects": [ { <CelesTrak OMM fields>, "STARWAKE_GROUP": "iss|tiangong|starlink", "LAUNCH_DATE": "YYYY-MM-DD" } ] }
+name: orbits
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # every 6 h, off the hour to spread load on CelesTrak
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: orbits
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build orbits.json from CelesTrak
+        shell: python
+        run: |
+          import datetime as dt, json, sys, time, urllib.request
+
+          GP = "https://celestrak.org/NORAD/elements/gp.php"
+          SATCAT = "https://celestrak.org/satcat/records.php"
+          UA = {"User-Agent": "starwake-data (GitHub Action; https://github.com/${{ github.repository }})"}
+          now = dt.datetime.now(dt.timezone.utc)
+
+          def get(url, tries=3):
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+                          return json.loads(r.read().decode("utf-8"))
+                  except Exception as e:
+                      print(f"retry {i + 1} for {url}: {e}", file=sys.stderr)
+                      time.sleep(10 * (i + 1))
+              raise SystemExit(f"failed: {url}")
+
+          def epoch(o):
+              return dt.datetime.fromisoformat(o["EPOCH"].rstrip("Z")).replace(tzinfo=dt.timezone.utc)
+
+          def valid(o):
+              try:
+                  return (o["OBJECT_NAME"] and int(o["NORAD_CAT_ID"]) > 0
+                          and 0.5 < float(o["MEAN_MOTION"]) < 20 and 0 <= float(o["ECCENTRICITY"]) < 1
+                          and abs(float(o["BSTAR"])) < 1
+                          and (now - epoch(o)).days < 14)
+              except Exception:
+                  return False
+
+          objects = []
+          iss = [o for o in get(f"{GP}?CATNR=25544&FORMAT=json") if valid(o)]
+          if not iss:
+              raise SystemExit("no valid ISS elements; keeping the published file")
+          for o in iss:
+              o["STARWAKE_GROUP"] = "iss"; o["LAUNCH_DATE"] = "1998-11-20"
+          objects += iss
+
+          for o in get(f"{GP}?CATNR=48274&FORMAT=json"):
+              if valid(o):
+                  o["STARWAKE_GROUP"] = "tiangong"; o["LAUNCH_DATE"] = "2021-04-29"; objects.append(o)
+
+          # Starlink trains: satellites launched in the last 30 days, grouped by launch (COSPAR "YYYY-NNN").
+          recent = [o for o in get(f"{GP}?GROUP=last-30-days&FORMAT=json")
+                    if o.get("OBJECT_NAME", "").upper().startswith("STARLINK") and valid(o)]
+          launches = sorted({o["OBJECT_ID"][:8] for o in recent})
+          launch_dates = {}
+          for intdes in launches:
+              try:
+                  rec = get(f"{SATCAT}?INTDES={intdes}&FORMAT=json")
+                  launch_dates[intdes] = min(r["LAUNCH_DATE"] for r in rec if r.get("LAUNCH_DATE"))
+              except SystemExit:
+                  pass
+          for o in recent:
+              o["STARWAKE_GROUP"] = "starlink"
+              if o["OBJECT_ID"][:8] in launch_dates:
+                  o["LAUNCH_DATE"] = launch_dates[o["OBJECT_ID"][:8]]
+              objects.append(o)
+
+          feed = {"schema": 1, "generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "celestrak", "objects": objects}
+          with open("orbits.json", "w") as f:
+              json.dump(feed, f, separators=(",", ":"), sort_keys=True)
+          print(f"{len(objects)} objects, {len(launches)} Starlink launches")
+
+      - name: Commit if changed
+        run: |
+          # `generated` always changes; only commit when the elements did.
+          if git diff --quiet -- orbits.json 2>/dev/null && git ls-files --error-unmatch orbits.json >/dev/null 2>&1; then exit 0; fi
+          old=$(git show HEAD:orbits.json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); d.pop("generated",None); print(json.dumps(d,sort_keys=True))' || true)
+          new=$(python3 -c 'import json; d=json.load(open("orbits.json")); d.pop("generated",None); print(json.dumps(d,sort_keys=True))')
+          if [ "$old" = "$new" ]; then echo "elements unchanged"; exit 0; fi
+          git config user.name "starwake-data bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add orbits.json
+          git commit -m "Update orbits.json"
+          git push
